@@ -1,0 +1,50 @@
+id: 52a5a332-012f-4499-b649-dd82aa4878f8
+name: Lab - Successful logon after brute force
+description: |
+  Detects a successful logon (4624) to an account that had 10 or more failed logons (4625) from the same
+  source beforehand. High confidence sign of a successful password guess.
+severity: High
+status: Available
+requiredDataConnectors:
+  - connectorId: WindowsSecurityEvents
+    dataTypes:
+      - SecurityEvent
+queryFrequency: 15m
+queryPeriod: 1h
+triggerOperator: gt
+triggerThreshold: 0
+tactics:
+  - CredentialAccess
+  - InitialAccess
+relevantTechniques:
+  - T1110
+  - T1078
+query: |
+  let threshold = 10;
+  let failures = SecurityEvent
+      | where EventID == 4625
+      | summarize FailCount=count(), LastFail=max(TimeGenerated) by IpAddress, TargetUserName, Computer
+      | where FailCount >= threshold;
+  let successes = SecurityEvent
+      | where EventID == 4624
+      | project SuccessTime=TimeGenerated, IpAddress, TargetUserName, Computer, LogonType;
+  failures
+  | join kind=inner (successes) on IpAddress, TargetUserName, Computer
+  | where SuccessTime > LastFail
+  | extend HostName = tostring(split(Computer, ".")[0])
+  | project SuccessTime, TargetUserName, HostName, IpAddress, FailCount, LogonType
+entityMappings:
+  - entityType: Account
+    fieldMappings:
+      - identifier: Name
+        columnName: TargetUserName
+  - entityType: Host
+    fieldMappings:
+      - identifier: HostName
+        columnName: HostName
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: IpAddress
+version: 1.0.0
+kind: Scheduled

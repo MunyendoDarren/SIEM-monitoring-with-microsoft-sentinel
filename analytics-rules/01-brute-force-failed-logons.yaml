@@ -1,0 +1,37 @@
+id: f94226e6-4f76-436e-846d-7e921fe927af
+name: Lab - Brute force - many failed logons from one source
+description: |
+  Detects 10 or more failed Windows logons (Event ID 4625) from the same source to the same host
+  within one hour. Indicates password guessing or password spray.
+severity: Medium
+status: Available
+requiredDataConnectors:
+  - connectorId: WindowsSecurityEvents
+    dataTypes:
+      - SecurityEvent
+queryFrequency: 15m
+queryPeriod: 1h
+triggerOperator: gt
+triggerThreshold: 0
+tactics:
+  - CredentialAccess
+relevantTechniques:
+  - T1110
+query: |
+  SecurityEvent
+  | where EventID == 4625
+  | summarize FailedAttempts=count(), TargetAccounts=dcount(TargetUserName),
+      FirstAttempt=min(TimeGenerated), LastAttempt=max(TimeGenerated) by IpAddress, Computer
+  | where FailedAttempts >= 10
+  | extend HostName = tostring(split(Computer, ".")[0])
+entityMappings:
+  - entityType: Host
+    fieldMappings:
+      - identifier: HostName
+        columnName: HostName
+  - entityType: IP
+    fieldMappings:
+      - identifier: Address
+        columnName: IpAddress
+version: 1.0.0
+kind: Scheduled

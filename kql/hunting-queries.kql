@@ -1,0 +1,122 @@
+// ============================================================================
+// Microsoft Sentinel lab: hunting queries (KQL)
+// Run in Sentinel > Logs. Queries marked WORKBOOK can be used as dashboard tiles.
+// ============================================================================
+
+// ---- 1. Failed logons by source and account (T1110) ------------------------
+SecurityEvent
+| where TimeGenerated > ago(24h)
+| where EventID == 4625
+| summarize Failures=count(), Accounts=dcount(TargetUserName), First=min(TimeGenerated), Last=max(TimeGenerated)
+    by IpAddress, Computer
+| order by Failures desc
+
+// ---- 2. Password spray: many accounts, few attempts each (T1110.003) -------
+SecurityEvent
+| where TimeGenerated > ago(24h)
+| where EventID == 4625
+| summarize Attempts=count(), DistinctAccounts=dcount(TargetUserName), Accounts=make_set(TargetUserName, 20)
+    by IpAddress, Computer, bin(TimeGenerated, 30m)
+| where DistinctAccounts >= 5
+
+// ---- 3. Brute force followed by a successful logon (T1110 -> T1078) --------
+let threshold = 10;
+let failures = SecurityEvent
+    | where TimeGenerated > ago(1d)
+    | where EventID == 4625
+    | summarize FailCount=count(), LastFail=max(TimeGenerated) by IpAddress, TargetUserName, Computer
+    | where FailCount >= threshold;
+let successes = SecurityEvent
+    | where TimeGenerated > ago(1d)
+    | where EventID == 4624
+    | project SuccessTime=TimeGenerated, IpAddress, TargetUserName, Computer, LogonType;
+failures
+| join kind=inner (successes) on IpAddress, TargetUserName, Computer
+| where SuccessTime > LastFail
+| project TargetUserName, Computer, IpAddress, FailCount, LastFail, SuccessTime, LogonType
+
+// ---- 4. New local accounts created (T1136.001) ------------------------------
+SecurityEvent
+| where TimeGenerated > ago(7d)
+| where EventID == 4720
+| project TimeGenerated, Computer, NewAccount=TargetUserName, CreatedBy=SubjectUserName
+
+// ---- 5. Members added to privileged local groups (T1098) --------------------
+SecurityEvent
+| where TimeGenerated > ago(7d)
+| where EventID == 4732
+| where TargetUserName =~ "Administrators" or TargetSid == "S-1-5-32-544"
+| project TimeGenerated, Computer, MemberSid, AddedBy=SubjectUserName, Group=TargetUserName
+
+// ---- 6. Security audit log cleared (T1070.001) ------------------------------
+SecurityEvent
+| where TimeGenerated > ago(7d)
+| where EventID == 1102
+| project TimeGenerated, Computer, ClearedBy=SubjectUserName, Domain=SubjectDomainName
+
+// ---- 7. Full account timeline: what did the new account do? -----------------
+let suspect = "svc_backup_lab";
+SecurityEvent
+| where TimeGenerated > ago(1d)
+| where TargetUserName =~ suspect or SubjectUserName =~ suspect
+| project TimeGenerated, EventID, Activity, Computer, SubjectUserName, TargetUserName, IpAddress, LogonType
+| order by TimeGenerated asc
+
+// ---- 8. Azure Activity: successful resource deletions (impact) --------------
+AzureActivity
+| where TimeGenerated > ago(7d)
+| where OperationNameValue endswith "DELETE"
+| where ActivityStatusValue in ("Success", "Succeeded")
+| project TimeGenerated, Caller, OperationNameValue, ResourceGroup, _ResourceId
+
+// ---- 9. Entra ID password spray: one IP, many users (needs SigninLogs) ------
+SigninLogs
+| where TimeGenerated > ago(1d)
+| where ResultType == 50126            // invalid username or password
+| summarize Users=dcount(UserPrincipalName), Attempts=count() by IPAddress, bin(TimeGenerated, 30m)
+| where Users >= 5
+
+// ---- 10. Entra ID sign-ins from multiple countries in one hour --------------
+SigninLogs
+| where TimeGenerated > ago(1d)
+| where ResultType == 0
+| extend Country = tostring(LocationDetails.countryOrRegion)
+| summarize Countries=make_set(Country), CountryCount=dcount(Country) by UserPrincipalName, bin(TimeGenerated, 1h)
+| where CountryCount > 1
+
+// ---- 11. THREAT INTEL: failed logons from VirusTotal high-risk IPs ----------
+// Requires a watchlist with alias VT_HighRisk and search key IpAddress
+let vt = _GetWatchlist('VT_HighRisk') | project IpAddress = tostring(SearchKey);
+SecurityEvent
+| where TimeGenerated > ago(7d)
+| where EventID == 4625
+| join kind=inner (vt) on IpAddress
+| summarize Attempts=count(), Accounts=make_set(TargetUserName, 10) by IpAddress, Computer
+
+// ============================== WORKBOOK TILES ==============================
+
+// WORKBOOK: failed logons over time
+SecurityEvent
+| where EventID == 4625
+| summarize Failures=count() by bin(TimeGenerated, 15m)
+| render timechart
+
+// WORKBOOK: top attacking IPs
+SecurityEvent
+| where EventID == 4625
+| summarize Failures=count() by IpAddress
+| top 10 by Failures desc
+| render barchart
+
+// WORKBOOK: most targeted accounts
+SecurityEvent
+| where EventID == 4625
+| summarize Failures=count() by TargetUserName
+| top 10 by Failures desc
+| render piechart
+
+// WORKBOOK: privileged group changes
+SecurityEvent
+| where EventID in (4720, 4732, 4728, 4756)
+| summarize Changes=count() by EventID, Activity, bin(TimeGenerated, 1h)
+| render columnchart
